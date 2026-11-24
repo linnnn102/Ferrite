@@ -1,8 +1,6 @@
+use crate::gdt::KERNEL_CODE_SELECTOR;
 use crate::spinlock::Spinlock;
 use core::mem::size_of;
-
-/// The 64-bit kernel code segment selector (CODE_SEG64 in boot/long_mode.asm).
-const KERNEL_CODE_SELECTOR: u16 = 0x08;
 
 /// One IDT gate descriptor, laid out exactly as the CPU expects.
 #[derive(Clone, Copy)]

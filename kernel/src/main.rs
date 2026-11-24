@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+mod gdt;
 mod idt;
 mod interrupts;
 mod port;
@@ -35,6 +36,8 @@ pub extern "C" fn kmain() -> ! {
     ok("VGA text driver");
     ok("Serial port (COM1)");
     ok("Hardware cursor");
+    gdt::init();
+    ok("GDT and TSS");
     interrupts::init();
     ok("CPU exception handlers");
 
