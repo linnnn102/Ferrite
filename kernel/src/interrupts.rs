@@ -190,6 +190,7 @@ pub fn init() {
         for (vector, &handler) in table.iter().enumerate() {
             idt.set_handler(vector as u8, handler);
         }
+        idt.set_stack(8, crate::gdt::DOUBLE_FAULT_IST);
     } // guard dropped here, so IDT is unlocked
     idt::load();
 }

@@ -62,6 +62,11 @@ impl Idt {
     pub fn set_handler(&mut self, vector: u8, handler: u64) {
         self.entries[vector as usize] = IdtEntry::new(handler);
     }
+
+    /// Makes `vector` run on IST stack `ist` (1-7) from the TSS instead of the current stack.
+    pub fn set_stack(&mut self, vector: u8, ist: u8) {
+        self.entries[vector as usize].ist = ist;
+    }
 }
 
 /// The 10-byte value `lidt` loads: table size minus one, then table address.
