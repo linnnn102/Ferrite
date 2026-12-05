@@ -63,11 +63,14 @@ pub fn unmask(irq: u8) {
 }
 
 /// Tells the PIC(s) the handler for `irq` is done, so they can send the next IRQ.
+/// Call exactly once at the end of each IRQ handler.
 pub fn end_of_interrupt(irq: u8) {
     // SAFETY: writing EOI to a PIC command port only tells it the current IRQ
     // is handled; it doesn't touch memory. Callers send it once per delivered IRQ.
-    if irq >= 8 {
-        unsafe { PIC2_COMMAND.write(EOI) };
+    unsafe {
+        if irq >= 8 {
+            PIC2_COMMAND.write(EOI);
+        }
+        PIC1_COMMAND.write(EOI);
     }
-    unsafe { PIC1_COMMAND.write(EOI) };
 }

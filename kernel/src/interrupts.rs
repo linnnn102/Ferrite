@@ -1,5 +1,6 @@
 use crate::idt::{self, IDT};
 use crate::pic;
+use crate::timer;
 use crate::{println, serial_println};
 
 // Entry stubs for CPU exceptions 0-31 and IRQs 32-47. Each one makes the stack look the same
@@ -212,6 +213,9 @@ extern "C" fn interrupt_handler(frame: &InterruptFrame) {
 
 /// Handles hardware interrupt `irq` (0-15).
 fn irq(irq: u8) {
+    if irq == 0 {
+        timer::tick();
+    }
     pic::end_of_interrupt(irq);
 }
 

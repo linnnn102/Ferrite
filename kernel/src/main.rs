@@ -8,6 +8,7 @@ mod pic;
 mod port;
 mod serial;
 mod spinlock;
+mod timer;
 mod vga;
 
 use core::panic::PanicInfo;
@@ -43,7 +44,8 @@ pub extern "C" fn kmain() -> ! {
     ok("CPU exception handlers");
     pic::init();
     ok("PIC remapped");
-    pic::unmask(0); // IRQ0 = timer (4d moves this into a timer driver)
+    timer::init();
+    ok("PIT timer (100 Hz)");
     interrupts::enable();
     ok("Hardware interrupts");
 
