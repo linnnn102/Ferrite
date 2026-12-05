@@ -4,6 +4,7 @@
 mod gdt;
 mod idt;
 mod interrupts;
+mod keyboard;
 mod pic;
 mod port;
 mod serial;
@@ -46,10 +47,25 @@ pub extern "C" fn kmain() -> ! {
     ok("PIC remapped");
     timer::init();
     ok("PIT timer (100 Hz)");
+    keyboard::init();
+    ok("Keyboard driver");
     interrupts::enable();
     ok("Hardware interrupts");
 
-    hlt_loop();
+    let mut decoder = keyboard::Decoder::new();
+    loop {
+        match keyboard::read_scancode() {
+            Some(scancode) => {
+                if let Some(byte) = decoder.decode(scancode) {
+                    vga::WRITER.lock().write_byte(byte);
+                    serial::SERIAL.lock().write_byte(byte);
+                }
+            }
+            // SAFETY: `hlt` only pauses the CPU until the next interrupt (a key or a
+            // timer tick); it doesn't touch memory or registers.
+            None => unsafe { core::arch::asm!("hlt") },
+        }
+    }
 }
 
 /// Prints a boot status line: a green "[ OK ]" tag followed by `msg`,

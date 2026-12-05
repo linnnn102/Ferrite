@@ -1,4 +1,5 @@
 use crate::idt::{self, IDT};
+use crate::keyboard;
 use crate::pic;
 use crate::timer;
 use crate::{println, serial_println};
@@ -213,8 +214,10 @@ extern "C" fn interrupt_handler(frame: &InterruptFrame) {
 
 /// Handles hardware interrupt `irq` (0-15).
 fn irq(irq: u8) {
-    if irq == 0 {
-        timer::tick();
+    match irq {
+        0 => timer::tick(),
+        1 => keyboard::handle_interrupt(),
+        _ => {}
     }
     pic::end_of_interrupt(irq);
 }
