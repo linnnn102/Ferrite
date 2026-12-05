@@ -4,6 +4,7 @@
 mod gdt;
 mod idt;
 mod interrupts;
+mod pic;
 mod port;
 mod serial;
 mod spinlock;
@@ -40,6 +41,11 @@ pub extern "C" fn kmain() -> ! {
     ok("GDT and TSS");
     interrupts::init();
     ok("CPU exception handlers");
+    pic::init();
+    ok("PIC remapped");
+    pic::unmask(0); // IRQ0 = timer (4d moves this into a timer driver)
+    interrupts::enable();
+    ok("Hardware interrupts");
 
     hlt_loop();
 }
@@ -59,6 +65,7 @@ fn ok(msg: &str) {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    interrupts::disable();
     // SAFETY: single CPU with interrupts off, so any holder of these locks is the
     // code that panicked, and it never resumes to use the data again.
     unsafe {

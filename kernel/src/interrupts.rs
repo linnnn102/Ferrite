@@ -1,9 +1,10 @@
 use crate::idt::{self, IDT};
+use crate::pic;
 use crate::{println, serial_println};
 
-// Entry stubs for CPU exceptions 0-31. Each one makes the stack look the same
+// Entry stubs for CPU exceptions 0-31 and IRQs 32-47. Each one makes the stack look the same
 // (error code + vector), then jumps to isr_common, which saves registers and
-// calls exception_handler.
+// calls interrupt_handler.
 core::arch::global_asm!(
     ".macro ISR_NOERR num",
     "isr\\num:",
@@ -49,6 +50,9 @@ core::arch::global_asm!(
     "ISR_ERR   29",
     "ISR_ERR   30",
     "ISR_NOERR 31",
+    ".irp n, 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47",
+    "ISR_NOERR \\n",
+    ".endr",
     "isr_common:",
     "    push rax",
     "    push rbx",
@@ -67,7 +71,7 @@ core::arch::global_asm!(
     "    push r15",
     "    mov rdi, rsp", // 1st argument = pointer to the saved frame
     "    cld",          // the calling convention requires the direction flag clear
-    "    call exception_handler",
+    "    call interrupt_handler",
     "    pop r15",
     "    pop r14",
     "    pop r13",
@@ -93,11 +97,13 @@ core::arch::global_asm!(
     "    .quad isr8, isr9, isr10, isr11, isr12, isr13, isr14, isr15",
     "    .quad isr16, isr17, isr18, isr19, isr20, isr21, isr22, isr23",
     "    .quad isr24, isr25, isr26, isr27, isr28, isr29, isr30, isr31",
+    "    .quad isr32, isr33, isr34, isr35, isr36, isr37, isr38, isr39",
+    "    .quad isr40, isr41, isr42, isr43, isr44, isr45, isr46, isr47"
 );
 
 unsafe extern "C" {
-    /// Addresses of the 32 exception stubs, defined in the assembly above.
-    static isr_table: [u64; 32];
+    /// Addresses of the 48 exception stubs, defined in the assembly above.
+    static isr_table: [u64; 48];
 }
 
 /// The registers saved by isr_common and the CPU, in stack order.
@@ -163,9 +169,8 @@ const EXCEPTION_NAMES: [&str; 32] = [
     "Reserved",
 ];
 
-/// Called by isr_common for every CPU exception.
-#[unsafe(no_mangle)]
-extern "C" fn exception_handler(frame: &InterruptFrame) {
+/// Handles CPU exceptions (vectors 0-31).
+fn exception(frame: &InterruptFrame) {
     let name = EXCEPTION_NAMES
         .get(frame.vector as usize)
         .unwrap_or(&"Unknown");
@@ -180,11 +185,11 @@ extern "C" fn exception_handler(frame: &InterruptFrame) {
     );
 }
 
-/// Points IDT entries 0-31 at the exception stubs, then loads the IDT.
+/// Points IDT entries 0-47 at the exception stubs, then loads the IDT.
 pub fn init() {
-    // SAFETY: isr_table is defined in the assembly above as 32 `.quad` addresses in
-    // .rodata, matching the declared [u64; 32], and nothing ever writes to it.
-    let table: &[u64; 32] = unsafe { &isr_table };
+    // SAFETY: isr_table is defined in the assembly above as 48 `.quad` addresses in
+    // .rodata, matching the declared [u64; 48], and nothing ever writes to it.
+    let table: &[u64; 48] = unsafe { &isr_table };
     {
         let mut idt = IDT.lock();
         for (vector, &handler) in table.iter().enumerate() {
@@ -193,4 +198,32 @@ pub fn init() {
         idt.set_stack(8, crate::gdt::DOUBLE_FAULT_IST);
     } // guard dropped here, so IDT is unlocked
     idt::load();
+}
+
+/// Called by isr_common for every interrupt: CPU exceptions and hardware IRQs.
+#[unsafe(no_mangle)]
+extern "C" fn interrupt_handler(frame: &InterruptFrame) {
+    match frame.vector {
+        0..32 => exception(frame),
+        32..48 => irq(frame.vector as u8 - pic::PIC1_OFFSET),
+        _ => unreachable!(),
+    }
+}
+
+/// Handles hardware interrupt `irq` (0-15).
+fn irq(irq: u8) {
+    pic::end_of_interrupt(irq);
+}
+
+/// Lets hardware interrupts reach the CPU (`sti`).
+pub fn enable() {
+    // SAFETY: the IDT has handlers for every vector the PIC can send (32-47),
+    // and the PIC is remapped, so every IRQ that arrives lands in a handler.
+    unsafe { core::arch::asm!("sti", options(nostack)) }
+}
+
+/// Stops hardware interrupts from reaching the CPU (`cli`).
+pub fn disable() {
+    // SAFETY: blocking interrupts only delays IRQs; it can't break memory safety.
+    unsafe { core::arch::asm!("cli", options(nostack)) }
 }
