@@ -130,10 +130,18 @@ impl Writer {
     }
 
     /// Writes one byte at the current position and moves forward.
-    /// `\n` starts a new line; other unprintable bytes are shown as a block.
+    /// `\n` starts a new line, backspace (0x08) erases the previous character on
+    /// this line; other unprintable bytes are shown as a block.
     pub fn write_byte(&mut self, byte: u8) {
         if byte == b'\n' {
             self.new_line();
+            return;
+        }
+        if byte == 0x08 {
+            if self.col > 0 {
+                self.col -= 1;
+                write_cell(self.row * WIDTH + self.col, b' ', self.attr);
+            }
             return;
         }
         // Printable ASCII is shown as-is; anything else as a block character.
