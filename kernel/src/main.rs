@@ -1,7 +1,10 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod gdt;
+mod heap;
 mod idt;
 mod interrupts;
 mod keyboard;
