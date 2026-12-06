@@ -11,6 +11,7 @@ mod keyboard;
 mod pic;
 mod port;
 mod serial;
+mod shell;
 mod spinlock;
 mod timer;
 mod vga;
@@ -55,26 +56,7 @@ pub extern "C" fn kmain() -> ! {
     interrupts::enable();
     ok("Hardware interrupts");
 
-    let mut decoder = keyboard::Decoder::new();
-    loop {
-        match keyboard::read_scancode() {
-            Some(scancode) => {
-                if let Some(byte) = decoder.decode(scancode) {
-                    // write_bytes also moves the blinking cursor.
-                    vga::WRITER.lock().write_bytes(&[byte]);
-                    if byte == 0x08 {
-                        // A terminal only moves left on \x08: overwrite with a space, then move back.
-                        serial_print!("\x08 \x08");
-                    } else {
-                        serial::SERIAL.lock().write_byte(byte);
-                    }
-                }
-            }
-            // SAFETY: `hlt` only pauses the CPU until the next interrupt (a key or a
-            // timer tick); it doesn't touch memory or registers.
-            None => unsafe { core::arch::asm!("hlt") },
-        }
-    }
+    shell::run();
 }
 
 /// Prints a boot status line: a green "[ OK ]" tag followed by `msg`,

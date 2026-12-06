@@ -61,8 +61,7 @@ unsafe impl GlobalAlloc for BumpAllocator {
     }
 }
 
-/// Bytes currently handed out (for a `meminfo` command later).
-#[allow(dead_code)] // used by the shell
+/// Bytes currently handed out (shown by the shell's `meminfo`).
 pub fn used() -> usize {
     ALLOCATOR.inner.lock().next - HEAP_START
 }

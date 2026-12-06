@@ -13,7 +13,6 @@ const BLANK_ATTR: u8 = color_code(Color::White, Color::Black);
 pub static WRITER: Spinlock<Writer> = Spinlock::new(Writer::new(Color::White, Color::Black));
 
 /// Fills the whole screen with spaces, white on black.
-#[allow(dead_code)] // will be used by the shell's `clear` command later 
 pub fn clear_screen() {
     for cell in 0..WIDTH * HEIGHT {
         write_cell(cell, b' ', BLANK_ATTR);
@@ -212,6 +211,14 @@ impl Writer {
             w.new_line();
         }
         w
+    }
+
+    /// Clears the screen and moves to the top-left corner.
+    pub fn clear(&mut self) {
+        clear_screen();
+        self.row = 0;
+        self.col = 0;
+        set_cursor(0, 0);
     }
 }
 

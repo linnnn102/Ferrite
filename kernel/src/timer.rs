@@ -41,13 +41,11 @@ pub fn tick() {
 }
 
 /// Timer ticks since `init`.
-#[allow(dead_code)] // used by the shell (Phase 6)
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
 /// Milliseconds since `init`.
-#[allow(dead_code)] // used by the shell (Phase 6)
 pub fn uptime_ms() -> u64 {
     ticks() * 1000 / HZ
 }
@@ -56,7 +54,6 @@ pub fn uptime_ms() -> u64 {
 ///
 /// Interrupts must be enabled, or this never returns. Never call it from an
 /// interrupt handler (handlers run with interrupts off).
-#[allow(dead_code)] // used by the shell (Phase 6)
 pub fn sleep_ms(ms: u64) {
     // Round up to whole ticks, plus one because we start partway through a tick.
     let end = ticks() + (ms * HZ).div_ceil(1000) + 1;
