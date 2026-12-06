@@ -1,6 +1,6 @@
-# Number of 512-byte sectors the bootloader loads for the kernel.
-# Must match KERNEL_SECTORS in boot/bootsect.asm.
-KERNEL_SECTORS := 127
+# Number of 512-byte sectors the bootloader loads for the kernel (192 KiB,
+# 0x10000-0x3FFFF). Passed to nasm; must be a multiple of 64.
+KERNEL_SECTORS := 384
 
 BUILD      := build
 KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kernel
@@ -10,8 +10,8 @@ KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kernel
 all: $(BUILD)/os.img
 
 # 1. Assemble the boot sector (-I tells nasm where %include files live)
-$(BUILD)/boot.bin: boot/*.asm | $(BUILD)
-	nasm -f bin -I boot/ boot/bootsect.asm -o $@
+$(BUILD)/boot.bin: boot/*.asm Makefile | $(BUILD)
+	nasm -f bin -I boot/ boot/bootsect.asm -o $@ -DKERNEL_SECTORS=$(KERNEL_SECTORS)
 
 # 2. Compile the Rust kernel. Must run *inside* kernel/ so Cargo finds
 #    kernel/.cargo/config.toml and the linker finds linker.ld.

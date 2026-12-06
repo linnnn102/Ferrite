@@ -1,6 +1,8 @@
 use crate::idt::{self, IDT};
 use crate::keyboard;
 use crate::pic;
+use crate::process;
+use crate::syscall;
 use crate::timer;
 use crate::{println, serial_println};
 
@@ -55,6 +57,10 @@ core::arch::global_asm!(
     ".irp n, 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47",
     "ISR_NOERR \\n",
     ".endr",
+    ".global isr128",
+    "ISR_NOERR 128", // syscall::SYSCALL_VECTOR
+    ".global isr129",
+    "ISR_NOERR 129", // process::YIELD_VECTOR
     "isr_common:",
     "    push rax",
     "    push rbx",
@@ -74,6 +80,7 @@ core::arch::global_asm!(
     "    mov rdi, rsp", // 1st argument = pointer to the saved frame
     "    cld",          // the calling convention requires the direction flag clear
     "    call interrupt_handler",
+    "    mov rsp, rax", // the frame to resume: the same one, or another process's
     "    pop r15",
     "    pop r14",
     "    pop r13",
@@ -106,34 +113,40 @@ core::arch::global_asm!(
 unsafe extern "C" {
     /// Addresses of the 48 exception stubs, defined in the assembly above.
     static isr_table: [u64; 48];
+    /// The stub for `syscall::SYSCALL_VECTOR`.
+    fn isr128();
+    /// The stub for `process::YIELD_VECTOR`.
+    fn isr129();
 }
 
 /// The registers saved by isr_common and the CPU, in stack order.
+/// A process that isn't running is paused as one of these on its stack.
 #[allow(dead_code)] // every field must exist to match the stack, even if unread
+#[derive(Default)]
 #[repr(C)]
-struct InterruptFrame {
-    r15: u64,
-    r14: u64,
-    r13: u64,
-    r12: u64,
-    r11: u64,
-    r10: u64,
-    r9: u64,
-    r8: u64,
-    rbp: u64,
-    rdi: u64,
-    rsi: u64,
-    rdx: u64,
-    rcx: u64,
-    rbx: u64,
-    rax: u64,
-    vector: u64,
-    error_code: u64,
-    rip: u64,
-    cs: u64,
-    rflags: u64,
-    rsp: u64,
-    ss: u64,
+pub struct InterruptFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rbx: u64,
+    pub rax: u64,
+    pub vector: u64,
+    pub error_code: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
 }
 
 const EXCEPTION_NAMES: [&str; 32] = [
@@ -176,6 +189,16 @@ fn exception(frame: &InterruptFrame) {
     let name = EXCEPTION_NAMES
         .get(frame.vector as usize)
         .unwrap_or(&"Unknown");
+    if frame.vector == 14 {
+        let address: u64;
+        // SAFETY: reading CR2 (the address that caused the page fault) has no
+        // side effects.
+        unsafe { core::arch::asm!("mov {}, cr2", out(reg) address, options(nomem, nostack)) }
+        panic!(
+            "EXCEPTION: Page Fault accessing {:#x} (error code {:#x}) at {:#x}",
+            address, frame.error_code, frame.rip
+        );
+    }
     if frame.vector == 3 {
         println!("EXCEPTION: {} at {:#x}", name, frame.rip);
         serial_println!("EXCEPTION: {} at {:#x}", name, frame.rip);
@@ -187,7 +210,7 @@ fn exception(frame: &InterruptFrame) {
     );
 }
 
-/// Points IDT entries 0-47 at the exception stubs, then loads the IDT.
+/// Points IDT entries 0-47 and the yield vector at their stubs, then loads the IDT.
 pub fn init() {
     // SAFETY: isr_table is defined in the assembly above as 48 `.quad` addresses in
     // .rodata, matching the declared [u64; 48], and nothing ever writes to it.
@@ -198,16 +221,38 @@ pub fn init() {
             idt.set_handler(vector as u8, handler);
         }
         idt.set_stack(8, crate::gdt::DOUBLE_FAULT_IST);
+        idt.set_handler(process::YIELD_VECTOR, isr129 as *const () as u64);
+        idt.set_handler(syscall::SYSCALL_VECTOR, isr128 as *const () as u64);
+        idt.set_user_trap(syscall::SYSCALL_VECTOR);
     } // guard dropped here, so IDT is unlocked
     idt::load();
 }
 
-/// Called by isr_common for every interrupt: CPU exceptions and hardware IRQs.
+/// Called by isr_common for every interrupt. Returns the frame to resume:
+/// `frame` itself, or another process's frame after a switch.
 #[unsafe(no_mangle)]
-extern "C" fn interrupt_handler(frame: &InterruptFrame) {
+extern "C" fn interrupt_handler(frame: &mut InterruptFrame) -> u64 {
+    let rsp = frame as *mut InterruptFrame as u64;
     match frame.vector {
-        0..32 => exception(frame),
-        32..48 => irq(frame.vector as u8 - pic::PIC1_OFFSET),
+        // A fault in user mode ends that program, not the kernel.
+        0..32 if frame.cs & 3 == 3 => {
+            let name = EXCEPTION_NAMES[frame.vector as usize];
+            syscall::user_fault(frame, name)
+        }
+        0..32 => {
+            exception(frame);
+            rsp
+        }
+        32 => {
+            irq(0);
+            process::schedule(rsp, true) // time slice over: next process
+        }
+        33..48 => {
+            irq(frame.vector as u8 - pic::PIC1_OFFSET);
+            rsp
+        }
+        0x80 => syscall::dispatch(frame),
+        0x81 => process::schedule(rsp, false), // process::yield_now
         _ => unreachable!(),
     }
 }
@@ -236,6 +281,20 @@ pub fn enable() {
 pub fn enable_and_hlt() {
     // SAFETY: same as `enable`; `hlt` then only pauses until the next interrupt.
     unsafe { core::arch::asm!("sti", "hlt", options(nostack)) }
+}
+
+/// Runs `f` with interrupts off, then turns them back on if they were on.
+pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+    let rflags: u64;
+    // SAFETY: pushes RFLAGS and pops it into a register; nothing else changes.
+    unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) rflags) }
+    let were_enabled = rflags & (1 << 9) != 0; // IF, the interrupt flag
+    disable();
+    let result = f();
+    if were_enabled {
+        enable();
+    }
+    result
 }
 
 /// Stops hardware interrupts from reaching the CPU (`cli`).

@@ -9,14 +9,21 @@ mod heap;
 mod idt;
 mod interrupts;
 mod keyboard;
+mod memory;
+mod paging;
 mod pic;
 mod port;
+mod process;
 mod serial;
 mod shell;
 mod spinlock;
+mod syscall;
+mod tasks;
 mod timer;
+mod userprog;
 mod vga;
 
+use alloc::format;
 use core::panic::PanicInfo;
 
 // The kernel's first instruction. Zeroes .bss, then jumps to kmain.
@@ -48,12 +55,19 @@ pub extern "C" fn kmain() -> ! {
     ok("GDT and TSS");
     interrupts::init();
     ok("CPU exception handlers");
+    memory::init();
+    let (free, _) = memory::frame_stats();
+    ok(&format!("Physical memory: {} MiB free", free * 4 / 1024));
+    paging::init();
+    ok("Paging (with guard pages)");
     pic::init();
     ok("PIC remapped");
     timer::init();
     ok("PIT timer (100 Hz)");
     keyboard::init();
     ok("Keyboard driver");
+    process::init();
+    ok("Scheduler (idle process)");
     interrupts::enable();
     ok("Hardware interrupts");
 

@@ -4,7 +4,10 @@ use core::mem::size_of;
 /// GDT selectors: the byte offset of each entry in the GDT.
 pub const KERNEL_CODE_SELECTOR: u16 = 0x08;
 pub const KERNEL_DATA_SELECTOR: u16 = 0x10;
-pub const TSS_SELECTOR: u16 = 0x18;
+pub const TSS_SELECTOR: u16 = 0x18; // 16 bytes: entries 3 and 4
+/// User-mode segments. The low 2 bits (3) are the privilege level: ring 3.
+pub const USER_DATA_SELECTOR: u16 = 0x28 | 3;
+pub const USER_CODE_SELECTOR: u16 = 0x30 | 3;
 
 /// The IST slot (1-7) used for double faults.
 pub const DOUBLE_FAULT_IST: u8 = 1;
@@ -51,7 +54,7 @@ const DOUBLE_FAULT_STACK_SIZE: usize = 4096 * 5;
 static mut DOUBLE_FAULT_STACK: [u8; DOUBLE_FAULT_STACK_SIZE] = [0; DOUBLE_FAULT_STACK_SIZE];
 
 static TSS: Spinlock<Tss> = Spinlock::new(Tss::new());
-static GDT: Spinlock<[u64; 5]> = Spinlock::new([0; 5]);
+static GDT: Spinlock<[u64; 7]> = Spinlock::new([0; 7]);
 
 /// Builds the kernel GDT with a TSS, loads it, and loads the TSS.
 pub fn init() {
@@ -73,11 +76,19 @@ pub fn init() {
 
     let gdt_addr = {
         let mut gdt = GDT.lock();
-        *gdt = [0, 0x00af9a000000ffff, 0x00cf92000000ffff, tss_low, tss_high];
-        &*gdt as *const [u64; 5] as u64
+        *gdt = [
+            0,
+            0x00af9a000000ffff, // kernel code: 64-bit, ring 0
+            0x00cf92000000ffff, // kernel data: ring 0
+            tss_low,
+            tss_high,
+            0x00cff2000000ffff, // user data: like kernel data, but DPL 3
+            0x00affa000000ffff, // user code: like kernel code, but DPL 3
+        ];
+        &*gdt as *const [u64; 7] as u64
     };
     let ptr = GdtPointer {
-        limit: (size_of::<[u64; 5]>() - 1) as u16,
+        limit: (size_of::<[u64; 7]>() - 1) as u16,
         base: gdt_addr,
     };
 
@@ -104,4 +115,10 @@ pub fn init() {
             tmp = lateout(reg) _,
         );
     }
+}
+
+/// Sets the stack the CPU switches to when an interrupt arrives in user mode
+/// (TSS.RSP0). The scheduler calls this with each process's kernel stack.
+pub fn set_kernel_stack(top: u64) {
+    TSS.lock().rsp[0] = top;
 }

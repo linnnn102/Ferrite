@@ -12,6 +12,17 @@ const BLANK_ATTR: u8 = color_code(Color::White, Color::Black);
 /// The global screen writer used by `print!` and `println!`.
 pub static WRITER: Spinlock<Writer> = Spinlock::new(Writer::new(Color::White, Color::Black));
 
+/// Writes `text` straight into the screen at (`row`, `col`), without moving
+/// the cursor or taking the WRITER lock. For status displays like the clock.
+pub fn write_at(row: usize, col: usize, text: &str, fg: Color, bg: Color) {
+    let attr = color_code(fg, bg);
+    for (i, byte) in text.bytes().enumerate() {
+        if col + i < WIDTH {
+            write_cell(row * WIDTH + col + i, byte, attr);
+        }
+    }
+}
+
 /// Fills the whole screen with spaces, white on black.
 pub fn clear_screen() {
     for cell in 0..WIDTH * HEIGHT {

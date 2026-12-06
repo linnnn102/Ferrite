@@ -1,7 +1,8 @@
 [org 0x7c00] ; bootloader offset
 STAGE2_SECTORS equ 2       ; size of stage 2 (everything after the boot sector)
 KERNEL_OFFSET  equ 0x10000 ; where the kernel is loaded (must match linker.ld)
-KERNEL_SECTORS equ 127     ; how many 512-byte sectors to load (must match Makefile)
+; KERNEL_SECTORS (how many 512-byte sectors to load) comes from the Makefile: nasm -DKERNEL_SECTORS=...
+CHUNK_SECTORS  equ 64      ; sectors per BIOS read: 64 * 512 = 32 KiB
 
 ; ===== Stage 1: the 512-byte boot sector the BIOS loads at 0x7c00 =====
 [bits 16]
@@ -25,15 +26,22 @@ KERNEL_SECTORS equ 127     ; how many 512-byte sectors to load (must match Makef
     mov dl, [BOOT_DRIVE]
     call disk_load
 
-    ; load the kernel at 0x10000 while the BIOS is still available
-    mov ax, KERNEL_OFFSET >> 4 ; ES:BX = 0x1000:0x0000 = 0x10000
-    mov es, ax
-    xor bx, bx
-    mov cl, 2 + STAGE2_SECTORS ; first sector after stage 2
-    mov dh, KERNEL_SECTORS
+    ; load the kernel at 0x10000, one 32 KiB chunk per BIOS read. A single read
+    ; can't go past the end of its 64 KiB segment, so each chunk gets a new one.
+    mov cx, KERNEL_SECTORS / CHUNK_SECTORS
+.next_chunk:
+    push cx
+    mov si, dap         ; DS:SI = disk address packet
+    mov ah, 0x42        ; int 0x13 extended read (by LBA, not cylinder/head/sector)
     mov dl, [BOOT_DRIVE]
-    call disk_load
+    int 0x13
+    jc disk_error
+    add word [dap.segment], CHUNK_SECTORS * 512 / 16 ; next 32 KiB of memory
+    add dword [dap.lba], CHUNK_SECTORS               ; next 64 sectors on disk
+    pop cx
+    loop .next_chunk
 
+    call detect_memory ; the memory map for the kernel (stage 2, now in memory)
     call switch_to_pm ; lives in stage 2, which is now in memory
     jmp $ ; this will actually never be executed
 
@@ -42,6 +50,18 @@ KERNEL_SECTORS equ 127     ; how many 512-byte sectors to load (must match Makef
 %include "disk.asm"
 
 BOOT_DRIVE    db 0
+
+%if KERNEL_SECTORS % CHUNK_SECTORS
+%error "KERNEL_SECTORS must be a multiple of CHUNK_SECTORS"
+%endif
+
+; Disk address packet for int 0x13, ah=0x42.
+dap:
+    db 0x10, 0               ; packet size, reserved
+    dw CHUNK_SECTORS         ; sectors to read
+    dw 0                     ; destination offset...
+.segment: dw KERNEL_OFFSET >> 4 ; ...and segment
+.lba:     dq 1 + STAGE2_SECTORS ; first sector to read (0 = boot sector)
 MSG_REAL_MODE db "16-bit real mode", 0
 
 times 510-($-$$) db 0 ; pad the boot sector to 510 bytes
@@ -51,6 +71,7 @@ dw 0xaa55             ; boot signature
 %include "gdt.asm"
 %include "32bit-print.asm"
 %include "switch_pm.asm"
+%include "e820.asm"
 %include "long_mode.asm"
 
 [bits 32]

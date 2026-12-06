@@ -1,6 +1,6 @@
 use crate::fs::{FileSystem, FsError, Node};
 use crate::port::Port;
-use crate::{heap, interrupts, keyboard, timer, vga};
+use crate::{heap, interrupts, keyboard, memory, process, tasks, timer, userprog, vga};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -8,24 +8,31 @@ use alloc::vec::Vec;
 const MAX_LINE: usize = 200;
 
 /// Each command (with its arguments) and what it does, for `help` and usage errors.
-const COMMANDS: [(&str, &str); 18] = [
+/// Descriptions stay short (20 chars): `help` shows two per 80-column line.
+const COMMANDS: [(&str, &str); 24] = [
     ("help", "list commands"),
     ("ls [DIR]", "list a directory"),
     ("cd [DIR]", "change directory"),
-    ("pwd", "print the current directory"),
+    ("pwd", "current directory"),
     ("mkdir DIR", "create a directory"),
     ("touch FILE", "create an empty file"),
-    ("write FILE TEXT", "write TEXT into FILE"),
+    ("write FILE TEXT", "write TEXT to FILE"),
     ("cat FILE", "print a file"),
     ("mv FROM TO", "move or rename"),
-    ("rm PATH", "delete a file or empty directory"),
+    ("rm PATH", "delete a file or dir"),
+    ("ps", "list processes"),
+    ("spawn PROGRAM", "clock|counter|hello"),
+    ("kill PID", "stop a process"),
+    ("run PROGRAM [&]", "hello|evil|loop"),
     ("echo TEXT", "print TEXT"),
     ("clear", "clear the screen"),
     ("uptime", "time since boot"),
-    ("ticks", "timer ticks since boot"),
+    ("ticks", "timer ticks"),
     ("sleep MS", "wait MS milliseconds"),
-    ("meminfo", "heap usage"),
-    ("panic", "trigger a kernel panic"),
+    ("meminfo", "memory usage"),
+    ("memmap", "BIOS memory map"),
+    ("crash null|stack", "test fault handling"),
+    ("panic", "kernel panic"),
     ("reboot", "restart the machine"),
 ];
 
@@ -95,8 +102,11 @@ fn execute(line: &str, fs: &mut FileSystem) {
     let args: Vec<&str> = words.collect();
     match (command, args.as_slice()) {
         ("help", []) => {
-            for (usage, what) in COMMANDS {
-                out!("  {:<16} {}\n", usage, what);
+            for pair in COMMANDS.chunks(2) {
+                for (usage, what) in pair {
+                    out!("  {:<16} {:<20}", usage, what);
+                }
+                out!("\n");
             }
         }
         ("ls", []) => list(fs, "."),
@@ -113,6 +123,20 @@ fn execute(line: &str, fs: &mut FileSystem) {
         },
         ("mv", [from, to]) => report(fs.rename(from, to)),
         ("rm", [path]) => report(fs.remove(path)),
+        ("ps", []) => ps(),
+        ("spawn", [name]) => match tasks::PROGRAMS.iter().find(|(n, _)| n == name) {
+            Some(&(name, entry)) => match process::spawn(name, entry) {
+                Some(pid) => out!("started {} as PID {}\n", name, pid),
+                None => out!("error: too many processes\n"),
+            },
+            None => out!("unknown program: {}. Try: clock, counter, hello\n", name),
+        },
+        ("run", [name]) => run_program(name, false),
+        ("run", [name, "&"]) => run_program(name, true),
+        ("kill", [pid]) => match pid.parse::<u32>() {
+            Ok(pid) if process::kill(pid) => {}
+            _ => out!("error: no such process (or it's the shell/idle)\n"),
+        },
         ("echo", words) => out!("{}\n", words.join(" ")),
         ("clear", []) => vga::WRITER.lock().clear(),
         ("uptime", []) => {
@@ -124,11 +148,28 @@ fn execute(line: &str, fs: &mut FileSystem) {
             Ok(ms) => timer::sleep_ms(ms),
             Err(_) => out!("usage: sleep MS\n"),
         },
-        ("meminfo", []) => out!(
-            "heap: {} bytes used of {} KiB\n",
-            heap::used(),
-            heap::HEAP_SIZE / 1024
-        ),
+        ("meminfo", []) => meminfo(),
+        ("memmap", []) => {
+            for e in memory::memory_map() {
+                let (base, length) = (e.base, e.length); // copy out of the packed struct
+                out!(
+                    "  {:#012x} - {:#012x}  {:>8} KiB  {}\n",
+                    base,
+                    base + length - 1,
+                    length / 1024,
+                    e.kind_name()
+                );
+            }
+        }
+        ("crash", ["null"]) => {
+            // SAFETY: deliberately not safe: page 0 is unmapped, so this
+            // read page-faults, which is what the command demonstrates.
+            unsafe { core::arch::asm!("mov rax, [0]", out("rax") _, options(nostack)) }
+        }
+        ("crash", ["stack"]) => {
+            out!("recursing until the stack hits its guard page...\n");
+            recurse(0);
+        }
         ("panic", []) => panic!("shell panic!"),
         ("reboot", []) => reboot(),
         // A known command with the wrong arguments: show its usage from the table.
@@ -154,6 +195,71 @@ fn list(fs: &FileSystem, dir: &str) {
             }
         }
         Err(e) => out!("error: {}\n", e),
+    }
+}
+
+/// Prints heap and physical memory usage.
+fn meminfo() {
+    let (free, total) = memory::frame_stats();
+    out!(
+        "heap:   {} bytes used of {} KiB\n",
+        heap::used(),
+        heap::HEAP_SIZE / 1024
+    );
+    out!(
+        "frames: {} used, {} free of {} ({} MiB free)\n",
+        total - free,
+        free,
+        total,
+        free * 4 / 1024
+    );
+}
+
+/// Uses 512 bytes of stack per call, forever, to overflow the stack.
+fn recurse(depth: u64) -> u64 {
+    let buffer = core::hint::black_box([depth; 64]);
+    if depth == u64::MAX {
+        return 0;
+    }
+    recurse(depth + 1) + buffer[0]
+}
+
+/// Starts user program `name`. Unless `background`, waits until it ends,
+/// like a shell running a command in the foreground.
+fn run_program(name: &str, background: bool) {
+    let Some((name, code)) = userprog::find(name) else {
+        out!("unknown program: {}. Try: hello, evil, loop\n", name);
+        return;
+    };
+    match process::spawn_user(name, code) {
+        Ok(pid) if background => out!("started {} as PID {}\n", name, pid),
+        Ok(pid) => {
+            while process::is_alive(pid) {
+                process::sleep_ms(20);
+            }
+        }
+        Err(e) => out!("error: {}\n", e),
+    }
+}
+
+/// Prints the process table.
+fn ps() {
+    let me = process::current_pid();
+    out!("  PID  STATE     MODE    CPU(ticks)  NAME\n");
+    for p in process::list().into_iter().flatten() {
+        let state = match p.state {
+            _ if p.pid == me => "running",
+            process::State::Ready => "ready",
+            process::State::Sleeping { .. } => "sleeping",
+        };
+        out!(
+            "  {:>3}  {:<8}  {:<6}  {:>10}  {}\n",
+            p.pid,
+            state,
+            if p.cr3 == 0 { "kernel" } else { "user" },
+            p.cpu_ticks,
+            p.name
+        );
     }
 }
 

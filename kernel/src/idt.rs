@@ -63,6 +63,13 @@ impl Idt {
         self.entries[vector as usize] = IdtEntry::new(handler);
     }
 
+    /// Lets user mode (ring 3) trigger `vector` with `int`, and keeps
+    /// interrupts on while it runs (a trap gate), so a system call can take
+    /// locks and be preempted like normal code.
+    pub fn set_user_trap(&mut self, vector: u8) {
+        self.entries[vector as usize].type_attr = 0xEF; // present, DPL 3, trap gate
+    }
+
     /// Makes `vector` run on IST stack `ist` (1-7) from the TSS instead of the current stack.
     pub fn set_stack(&mut self, vector: u8, ist: u8) {
         self.entries[vector as usize].ist = ist;
