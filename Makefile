@@ -1,6 +1,6 @@
 # Number of 512-byte sectors the bootloader loads for the kernel.
 # Must match KERNEL_SECTORS in boot/bootsect.asm.
-KERNEL_SECTORS := 64
+KERNEL_SECTORS := 127
 
 BUILD      := build
 KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kernel

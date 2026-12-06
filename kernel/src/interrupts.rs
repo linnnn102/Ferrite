@@ -229,6 +229,15 @@ pub fn enable() {
     unsafe { core::arch::asm!("sti", options(nostack)) }
 }
 
+/// Enables interrupts and halts until the next one, as one step.
+///
+/// `sti` only takes effect after the instruction that follows it, so no
+/// interrupt can slip in between `sti` and `hlt` and be missed.
+pub fn enable_and_hlt() {
+    // SAFETY: same as `enable`; `hlt` then only pauses until the next interrupt.
+    unsafe { core::arch::asm!("sti", "hlt", options(nostack)) }
+}
+
 /// Stops hardware interrupts from reaching the CPU (`cli`).
 pub fn disable() {
     // SAFETY: blocking interrupts only delays IRQs; it can't break memory safety.

@@ -1,7 +1,7 @@
 [org 0x7c00] ; bootloader offset
 STAGE2_SECTORS equ 2       ; size of stage 2 (everything after the boot sector)
 KERNEL_OFFSET  equ 0x10000 ; where the kernel is loaded (must match linker.ld)
-KERNEL_SECTORS equ 64      ; how many 512-byte sectors to load (must match Makefile)
+KERNEL_SECTORS equ 127     ; how many 512-byte sectors to load (must match Makefile)
 
 ; ===== Stage 1: the 512-byte boot sector the BIOS loads at 0x7c00 =====
 [bits 16]
