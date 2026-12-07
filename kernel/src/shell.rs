@@ -1,7 +1,8 @@
 use crate::ata;
 use crate::fs::{FileSystem, FsError, Node};
 use crate::port::Port;
-use crate::{heap, interrupts, keyboard, memory, process, tasks, timer, userprog, vga};
+use crate::{heap, interrupts, keyboard, memory, process, tasks, timer, vga};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +26,7 @@ const COMMANDS: [(&str, &str); 25] = [
     ("ps", "list processes"),
     ("spawn PROGRAM", "clock|counter|hello"),
     ("kill PID", "stop a process"),
-    ("run PROGRAM [&]", "hello|evil|loop"),
+    ("run PROGRAM [&]", "run /bin/PROGRAM"),
     ("echo TEXT", "print TEXT"),
     ("clear", "clear the screen"),
     ("uptime", "time since boot"),
@@ -121,7 +122,10 @@ fn execute(line: &str, fs: &mut FileSystem) {
             changed(fs.write(file, &text.join(" ")), fs)
         }
         ("cat", [file]) => match fs.read(file) {
-            Ok(text) => out!("{}\n", text),
+            Ok(bytes) => match core::str::from_utf8(bytes) {
+                Ok(text) => out!("{}\n", text),
+                Err(_) => out!("{}: binary file ({} bytes)\n", file, bytes.len()),
+            },
             Err(e) => out!("error: {}\n", e),
         },
         ("mv", [from, to]) => changed(fs.rename(from, to), fs),
@@ -134,8 +138,8 @@ fn execute(line: &str, fs: &mut FileSystem) {
             },
             None => out!("unknown program: {}. Try: clock, counter, hello\n", name),
         },
-        ("run", [name]) => run_program(name, false),
-        ("run", [name, "&"]) => run_program(name, true),
+        ("run", [program]) => run_program(fs, program, false),
+        ("run", [program, "&"]) => run_program(fs, program, true),
         ("kill", [pid]) => match pid.parse::<u32>() {
             Ok(pid) if process::kill(pid) => {}
             _ => out!("error: no such process (or it's the shell/idle)\n"),
@@ -194,7 +198,7 @@ fn list(fs: &FileSystem, dir: &str) {
             for (name, node) in entries {
                 match node {
                     Node::Dir => out!("  {}/\n", name),
-                    Node::File(text) => out!("  {:<20} {} bytes\n", name, text.len()),
+                    Node::File(data) => out!("  {:<20} {} bytes\n", name, data.len()),
                 }
             }
         }
@@ -228,21 +232,31 @@ fn recurse(depth: u64) -> u64 {
     recurse(depth + 1) + buffer[0]
 }
 
-/// Starts user program `name`. Unless `background`, waits until it ends,
-/// like a shell running a command in the foreground.
-fn run_program(name: &str, background: bool) {
-    let Some((name, code)) = userprog::find(name) else {
-        out!("unknown program: {}. Try: hello, evil, loop\n", name);
-        return;
+/// Starts the program in file /bin/PROGRAM (or at PROGRAM, if it is a path
+/// with a '/'). Unless `background`, waits until it ends, like a shell
+/// running a command in the foreground.
+fn run_program(fs: &FileSystem, program: &str, background: bool) {
+    let path = if program.contains('/') {
+        String::from(program)
+    } else {
+        format!("/bin/{}", program)
     };
-    match process::spawn_user(name, code) {
+    let image = match fs.read(&path) {
+        Ok(image) => image,
+        Err(e) => {
+            out!("{}: {}\n", path, e);
+            return;
+        }
+    };
+    let name = program.rsplit('/').next().unwrap_or(program);
+    match process::spawn_user(name, image) {
         Ok(pid) if background => out!("started {} as PID {}\n", name, pid),
         Ok(pid) => {
             while process::is_alive(pid) {
                 process::sleep_ms(20);
             }
         }
-        Err(e) => out!("error: {}\n", e),
+        Err(e) => out!("{}: {}\n", path, e),
     }
 }
 
@@ -262,7 +276,7 @@ fn ps() {
             state,
             if p.cr3 == 0 { "kernel" } else { "user" },
             p.cpu_ticks,
-            p.name
+            p.name.as_str()
         );
     }
 }

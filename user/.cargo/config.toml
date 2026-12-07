@@ -1,0 +1,8 @@
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+# Link at the user-space address the kernel loads programs to (user.ld).
+# The code stays position-independent (rip-relative, like the library code
+# it links with), but the result is an ordinary fixed-address executable.
+rustflags = ["-C", "link-arg=-Tuser.ld", "-C", "link-arg=--no-pie"]

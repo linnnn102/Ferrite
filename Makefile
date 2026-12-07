@@ -5,9 +5,13 @@ KERNEL_SECTORS := 384
 BUILD      := build
 KERNEL_ELF := kernel/target/x86_64-unknown-none/release/kernel
 
-.PHONY: all run debug clean kernel
+# User programs: separate Rust executables (user/src/bin), installed in /bin.
+PROGRAMS := hello primes evil spin
+USER_BIN := user/target/x86_64-unknown-none/release
 
-all: $(BUILD)/os.img
+.PHONY: all run debug clean kernel programs
+
+all: $(BUILD)/os.img $(BUILD)/disk.img
 
 # 1. Assemble the boot sector (-I tells nasm where %include files live)
 $(BUILD)/boot.bin: boot/*.asm Makefile | $(BUILD)
@@ -38,11 +42,16 @@ $(BUILD)/os.img: $(BUILD)/boot.bin $(BUILD)/kernel.bin
 	dd if=$(BUILD)/kernel.bin of=$@ bs=512 seek=$$boot conv=notrunc 2>/dev/null
 	@echo "built $@"
 
-# The data disk holds the file system. Created once, never overwritten, so
-# files survive rebuilds (`make clean` deletes it).
-$(BUILD)/disk.img: | $(BUILD)
-	dd if=/dev/zero of=$@ bs=1M count=4 2>/dev/null
-	@echo "created empty data disk $@"
+# 5. Compile the user programs. Phony like `kernel`: Cargo skips unchanged work.
+programs:
+	cd user && cargo build --release
+
+# 6. The data disk holds the file system. It is created once and never wiped,
+#    so files survive rebuilds (`make clean` deletes it). Every build copies
+#    the programs into its /bin and keeps all other files.
+$(BUILD)/disk.img: programs tools/install.py | $(BUILD)
+	@test -f $@ || { dd if=/dev/zero of=$@ bs=1M count=4 2>/dev/null; echo "created empty data disk $@"; }
+	@python3 tools/install.py $@ $(addprefix $(USER_BIN)/,$(PROGRAMS))
 
 # Boot disk = primary master (index 0), data disk = primary slave (index 1).
 DRIVES = -drive format=raw,file=$(BUILD)/os.img,index=0 -drive format=raw,file=$(BUILD)/disk.img,index=1
@@ -60,3 +69,4 @@ $(BUILD):
 clean:
 	rm -rf $(BUILD)
 	cd kernel && cargo clean
+	cd user && cargo clean

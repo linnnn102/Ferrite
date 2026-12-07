@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod ata;
+mod elf;
 mod fs;
 mod gdt;
 mod heap;
@@ -21,7 +22,6 @@ mod spinlock;
 mod syscall;
 mod tasks;
 mod timer;
-mod userprog;
 mod vga;
 
 use alloc::format;

@@ -1,4 +1,5 @@
 build/
 kernel/target/
+user/target/
 .DS_Store
 ROADMAP.md

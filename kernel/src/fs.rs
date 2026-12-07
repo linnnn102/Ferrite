@@ -1,8 +1,9 @@
-//! An in-memory file system: directories and text files that live on the heap
-//! and disappear on reboot.
+//! The file system: directories and files, kept on the heap while the OS runs
+//! and saved to the data disk after every change.
 //!
 //! Every file and directory is stored in one map, keyed by its absolute path
 //! ("/docs/notes.txt"). The root "/" is always a directory and is not stored.
+//! A file holds bytes: text, or a program (the executables in /bin).
 
 use crate::ata::{self, SECTOR_SIZE};
 use alloc::collections::BTreeMap;
@@ -14,7 +15,7 @@ use core::fmt;
 /// One entry in the file system.
 pub enum Node {
     Dir,
-    File(String),
+    File(Vec<u8>),
 }
 
 /// Why a file system operation failed.
@@ -125,7 +126,7 @@ impl FileSystem {
         if self.nodes.contains_key(&abs) {
             return Ok(());
         }
-        self.create(abs, Node::File(String::new()))
+        self.create(abs, Node::File(Vec::new()))
     }
 
     /// Replaces a file's contents, creating the file if needed.
@@ -134,16 +135,16 @@ impl FileSystem {
         match self.nodes.get_mut(&abs) {
             Some(Node::File(contents)) => {
                 contents.clear();
-                contents.push_str(text);
+                contents.extend_from_slice(text.as_bytes());
                 Ok(())
             }
             Some(Node::Dir) => Err(FsError::IsADirectory),
-            None => self.create(abs, Node::File(String::from(text))),
+            None => self.create(abs, Node::File(text.as_bytes().to_vec())),
         }
     }
 
     /// A file's contents.
-    pub fn read(&self, path: &str) -> Result<&str, FsError> {
+    pub fn read(&self, path: &str) -> Result<&[u8], FsError> {
         let abs = self.resolve(path);
         match self.nodes.get(&abs) {
             Some(Node::File(contents)) => Ok(contents),
@@ -335,11 +336,11 @@ impl FileSystem {
     }
 }
 
-/// A file's text as bytes (nothing for a directory).
+/// A file's bytes (nothing for a directory).
 fn contents(node: &Node) -> &[u8] {
     match node {
         Node::Dir => &[],
-        Node::File(text) => text.as_bytes(),
+        Node::File(data) => data,
     }
 }
 
@@ -353,13 +354,13 @@ fn parse(bytes: &[u8]) -> Option<FileSystem> {
         let path_len = u16::from_le_bytes(input.take(2)?.try_into().ok()?) as usize;
         let path = core::str::from_utf8(input.take(path_len)?).ok()?;
         let data_len = u32::from_le_bytes(input.take(4)?.try_into().ok()?) as usize;
-        let data = core::str::from_utf8(input.take(data_len)?).ok()?;
+        let data = input.take(data_len)?;
         if !path.starts_with('/') {
             return None;
         }
         let node = match kind {
             0 => Node::Dir,
-            1 => Node::File(String::from(data)),
+            1 => Node::File(data.to_vec()),
             _ => return None,
         };
         fs.nodes.insert(String::from(path), node);

@@ -120,8 +120,19 @@ pub fn map_user_page(pml4: u64, virt: u64, phys: u64, flags: u64) -> Option<()> 
     Some(())
 }
 
+/// Allocates a zeroed frame and maps it as the writable user page at `virt`.
+/// Returns the frame's address. Fails (leaking nothing) if out of memory.
+pub fn map_new_user_page(pml4: u64, virt: u64) -> Option<u64> {
+    let frame = memory::alloc_frame()?;
+    if map_user_page(pml4, virt, frame, WRITABLE).is_none() {
+        memory::free_frame(frame);
+        return None;
+    }
+    Some(frame)
+}
+
 /// The physical address `virt` maps to in `pml4`, if it is a present user page.
-fn translate(pml4: u64, virt: u64) -> Option<u64> {
+pub fn translate(pml4: u64, virt: u64) -> Option<u64> {
     let indices = [
         (virt >> 39) & 511,
         (virt >> 30) & 511,

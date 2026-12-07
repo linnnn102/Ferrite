@@ -17,10 +17,10 @@ use crate::gdt::{
     self, KERNEL_CODE_SELECTOR, KERNEL_DATA_SELECTOR, USER_CODE_SELECTOR, USER_DATA_SELECTOR,
 };
 use crate::interrupts::{self, InterruptFrame};
-use crate::memory::{self, FRAME_SIZE};
-use crate::paging::{self, USER_BASE, WRITABLE};
+use crate::memory::FRAME_SIZE;
+use crate::paging::{self, USER_BASE};
 use crate::spinlock::Spinlock;
-use crate::timer;
+use crate::{elf, timer};
 use core::mem::size_of;
 
 pub const MAX_PROCESSES: usize = 8;
@@ -40,10 +40,49 @@ pub enum State {
     Sleeping { until: u64 },
 }
 
+/// Longest process name kept (longer names are cut).
+const NAME_LEN: usize = 16;
+
+/// A process name, stored inside the `Process` (no heap), so the table can
+/// be copied and the name outlives the file it came from.
+#[derive(Clone, Copy)]
+pub struct Name {
+    bytes: [u8; NAME_LEN],
+    len: usize,
+}
+
+impl Name {
+    /// `const` so the static process table can use it.
+    pub const fn new(name: &str) -> Self {
+        let src = name.as_bytes();
+        let len = if src.len() < NAME_LEN {
+            src.len()
+        } else {
+            NAME_LEN
+        };
+        let mut bytes = [0; NAME_LEN];
+        let mut i = 0;
+        while i < len {
+            bytes[i] = src[i];
+            i += 1;
+        }
+        Name { bytes, len }
+    }
+
+    pub fn as_str(&self) -> &str {
+        let bytes = &self.bytes[..self.len];
+        match core::str::from_utf8(bytes) {
+            Ok(name) => name,
+            // Cut in the middle of a character: drop the partial one.
+            Err(e) => core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Process {
     pub pid: u32,
-    pub name: &'static str,
+    pub name: Name,
     pub state: State,
     /// Timer ticks this process was running for.
     pub cpu_ticks: u64,
@@ -73,7 +112,7 @@ static TABLE: Spinlock<Table> = Spinlock::new(Table {
         let mut slots = [None; MAX_PROCESSES];
         slots[0] = Some(Process {
             pid: 1,
-            name: "shell",
+            name: Name::new("shell"),
             state: State::Ready,
             cpu_ticks: 0,
             saved_rsp: 0,
@@ -130,7 +169,7 @@ extern "C" fn idle() {
 
 /// Adds a process whose first frame is `frame` (rsp is filled in when it's
 /// a kernel process). Returns its PID, or `None` if the table is full.
-fn add(name: &'static str, mut frame: InterruptFrame, cr3: u64) -> Option<u32> {
+fn add(name: &str, mut frame: InterruptFrame, cr3: u64) -> Option<u32> {
     interrupts::without_interrupts(|| {
         let mut table = TABLE.lock();
         let slot = (1..MAX_PROCESSES).find(|&i| table.slots[i].is_none())?;
@@ -151,7 +190,7 @@ fn add(name: &'static str, mut frame: InterruptFrame, cr3: u64) -> Option<u32> {
         table.next_pid += 1;
         table.slots[slot] = Some(Process {
             pid,
-            name,
+            name: Name::new(name),
             state: State::Ready,
             cpu_ticks: 0,
             saved_rsp: frame_addr,
@@ -164,7 +203,7 @@ fn add(name: &'static str, mut frame: InterruptFrame, cr3: u64) -> Option<u32> {
 
 /// Starts `entry` as a new kernel process. Returns its PID, or `None` if the
 /// table is full.
-pub fn spawn(name: &'static str, entry: extern "C" fn()) -> Option<u32> {
+pub fn spawn(name: &str, entry: extern "C" fn()) -> Option<u32> {
     let frame = InterruptFrame {
         rdi: entry as *const () as u64, // 1st argument of process_start
         rip: process_start as *const () as u64,
@@ -176,19 +215,22 @@ pub fn spawn(name: &'static str, entry: extern "C" fn()) -> Option<u32> {
     add(name, frame, 0)
 }
 
-/// Starts a user-mode process running `code`, loaded at USER_BASE in a new
+/// Starts a user-mode process from the ELF executable `image`, in a new
 /// address space with a 16 KiB stack. Returns its PID.
-pub fn spawn_user(name: &'static str, code: &[u8]) -> Result<u32, &'static str> {
+pub fn spawn_user(name: &str, image: &[u8]) -> Result<u32, &'static str> {
     let pml4 = paging::new_user_space().ok_or("out of memory")?;
-    if load_user(pml4, code).is_none() {
-        paging::free_user_space(pml4);
-        return Err("out of memory");
-    }
+    let entry = match load_user(pml4, image) {
+        Ok(entry) => entry,
+        Err(e) => {
+            paging::free_user_space(pml4);
+            return Err(e);
+        }
+    };
     let frame = InterruptFrame {
-        rip: USER_BASE,
+        rip: entry,
         cs: USER_CODE_SELECTOR as u64,
         rflags: 0x202,
-        rsp: USER_STACK_TOP,
+        rsp: USER_STACK_TOP - 8, // as if `call` had pushed a return address
         ss: USER_DATA_SELECTOR as u64,
         ..Default::default()
     };
@@ -198,20 +240,14 @@ pub fn spawn_user(name: &'static str, code: &[u8]) -> Result<u32, &'static str> 
     })
 }
 
-/// Maps `code` at USER_BASE and an empty stack below USER_STACK_TOP.
-fn load_user(pml4: u64, code: &[u8]) -> Option<()> {
-    for (i, chunk) in code.chunks(FRAME_SIZE as usize).enumerate() {
-        let frame = memory::alloc_frame()?;
-        // SAFETY: the frame is fresh, identity-mapped and 4 KiB long; a chunk
-        // is at most 4 KiB.
-        unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), frame as *mut u8, chunk.len()) };
-        paging::map_user_page(pml4, USER_BASE + i as u64 * FRAME_SIZE, frame, WRITABLE)?;
-    }
+/// Loads the program into `pml4` and maps an empty stack below
+/// USER_STACK_TOP. Returns the program's entry point.
+fn load_user(pml4: u64, image: &[u8]) -> Result<u64, &'static str> {
+    let entry = elf::load(pml4, image)?;
     for i in 1..=USER_STACK_PAGES {
-        let frame = memory::alloc_frame()?;
-        paging::map_user_page(pml4, USER_STACK_TOP - i * FRAME_SIZE, frame, WRITABLE)?;
+        paging::map_new_user_page(pml4, USER_STACK_TOP - i * FRAME_SIZE).ok_or("out of memory")?;
     }
-    Some(())
+    Ok(entry)
 }
 
 /// Where every new process starts: runs its code, then exits.
