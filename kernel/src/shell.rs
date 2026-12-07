@@ -1,15 +1,17 @@
+use crate::ata;
 use crate::fs::{FileSystem, FsError, Node};
 use crate::port::Port;
 use crate::{heap, interrupts, keyboard, memory, process, tasks, timer, userprog, vga};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Longest line the shell accepts. Stops one held-down key from filling the heap.
 const MAX_LINE: usize = 200;
 
 /// Each command (with its arguments) and what it does, for `help` and usage errors.
 /// Descriptions stay short (20 chars): `help` shows two per 80-column line.
-const COMMANDS: [(&str, &str); 24] = [
+const COMMANDS: [(&str, &str); 25] = [
     ("help", "list commands"),
     ("ls [DIR]", "list a directory"),
     ("cd [DIR]", "change directory"),
@@ -31,6 +33,7 @@ const COMMANDS: [(&str, &str); 24] = [
     ("sleep MS", "wait MS milliseconds"),
     ("meminfo", "memory usage"),
     ("memmap", "BIOS memory map"),
+    ("diskinfo", "data disk info"),
     ("crash null|stack", "test fault handling"),
     ("panic", "kernel panic"),
     ("reboot", "restart the machine"),
@@ -48,9 +51,7 @@ macro_rules! out {
 pub fn run() -> ! {
     let mut decoder = keyboard::Decoder::new();
     let mut line = String::new();
-    let mut fs = FileSystem::new();
-    // A file to find on first boot. Can't fail: the root exists and is empty.
-    let _ = fs.write("/readme.txt", "Welcome to Ferrite!");
+    let mut fs = open_file_system();
     out!("\nType 'help' for a list of commands.\n");
     prompt(&fs);
     loop {
@@ -114,15 +115,17 @@ fn execute(line: &str, fs: &mut FileSystem) {
         ("cd", []) => report(fs.cd("/")),
         ("cd", [dir]) => report(fs.cd(dir)),
         ("pwd", []) => out!("{}\n", fs.cwd()),
-        ("mkdir", [dir]) => report(fs.mkdir(dir)),
-        ("touch", [file]) => report(fs.touch(file)),
-        ("write", [file, text @ ..]) if !text.is_empty() => report(fs.write(file, &text.join(" "))),
+        ("mkdir", [dir]) => changed(fs.mkdir(dir), fs),
+        ("touch", [file]) => changed(fs.touch(file), fs),
+        ("write", [file, text @ ..]) if !text.is_empty() => {
+            changed(fs.write(file, &text.join(" ")), fs)
+        }
         ("cat", [file]) => match fs.read(file) {
             Ok(text) => out!("{}\n", text),
             Err(e) => out!("error: {}\n", e),
         },
-        ("mv", [from, to]) => report(fs.rename(from, to)),
-        ("rm", [path]) => report(fs.remove(path)),
+        ("mv", [from, to]) => changed(fs.rename(from, to), fs),
+        ("rm", [path]) => changed(fs.remove(path), fs),
         ("ps", []) => ps(),
         ("spawn", [name]) => match tasks::PROGRAMS.iter().find(|(n, _)| n == name) {
             Some(&(name, entry)) => match process::spawn(name, entry) {
@@ -149,6 +152,7 @@ fn execute(line: &str, fs: &mut FileSystem) {
             Err(_) => out!("usage: sleep MS\n"),
         },
         ("meminfo", []) => meminfo(),
+        ("diskinfo", []) => diskinfo(fs),
         ("memmap", []) => {
             for e in memory::memory_map() {
                 let (base, length) = (e.base, e.length); // copy out of the packed struct
@@ -260,6 +264,63 @@ fn ps() {
             p.cpu_ticks,
             p.name
         );
+    }
+}
+
+/// True once the file system was loaded from (or created on) the data disk,
+/// so changes should be saved there.
+static ON_DISK: AtomicBool = AtomicBool::new(false);
+
+/// Loads the file system from the data disk, or starts a new one.
+fn open_file_system() -> FileSystem {
+    match FileSystem::load() {
+        Ok(Some(fs)) => {
+            ON_DISK.store(true, Ordering::Relaxed);
+            out!(
+                "Loaded the file system from disk ({} bytes).\n",
+                fs.stored_size()
+            );
+            fs
+        }
+        Ok(None) => {
+            ON_DISK.store(true, Ordering::Relaxed);
+            out!("Empty data disk: created a new file system.\n");
+            let mut fs = FileSystem::new();
+            changed(fs.write("/readme.txt", "Welcome to Ferrite!"), &fs);
+            fs
+        }
+        Err(e) => {
+            out!("No data disk ({}): files will not be saved.\n", e);
+            let mut fs = FileSystem::new();
+            let _ = fs.write("/readme.txt", "Welcome to Ferrite!");
+            fs
+        }
+    }
+}
+
+/// Reports a file system change: prints the error, or saves the file system
+/// to disk after a successful change.
+fn changed(result: Result<(), FsError>, fs: &FileSystem) {
+    match result {
+        Err(e) => out!("error: {}\n", e),
+        Ok(()) if ON_DISK.load(Ordering::Relaxed) => {
+            if let Err(e) = fs.save() {
+                out!("warning: not saved to disk: {}\n", e);
+            }
+        }
+        Ok(()) => {}
+    }
+}
+
+/// Prints the data disk's model and size, and how much the file system uses.
+fn diskinfo(fs: &FileSystem) {
+    match ata::identify() {
+        Ok(info) => {
+            let model = core::str::from_utf8(&info.model).unwrap_or("?").trim();
+            out!("disk:  {} ({} KiB)\n", model, info.sectors / 2);
+            out!("files: {} bytes stored\n", fs.stored_size());
+        }
+        Err(e) => out!("no data disk: {}\n", e),
     }
 }
 

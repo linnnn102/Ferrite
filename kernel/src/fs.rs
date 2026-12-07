@@ -4,6 +4,7 @@
 //! Every file and directory is stored in one map, keyed by its absolute path
 //! ("/docs/notes.txt"). The root "/" is always a directory and is not stored.
 
+use crate::ata::{self, SECTOR_SIZE};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -255,4 +256,170 @@ fn parent_of(abs: &str) -> &str {
 /// "/a/b" -> "b".
 fn name_of(abs: &str) -> &str {
     abs.rsplit('/').next().unwrap_or(abs)
+}
+
+// ===== Saving to and loading from the data disk =====
+//
+// The whole file system is stored from sector 0 of the data disk:
+//   "FERRITE1" | u32 body length | u32 entry count | entries...
+// and each entry is
+//   u8 kind (0 = directory, 1 = file) | u16 path length | path
+//   | u32 data length | data
+// All numbers are little-endian.
+
+const MAGIC: &[u8; 8] = b"FERRITE1";
+const HEADER: usize = 16;
+/// The disk area the file system may use: 1 MiB.
+const MAX_STORED: usize = 1024 * 1024;
+
+impl FileSystem {
+    /// Bytes the file system takes on disk.
+    pub fn stored_size(&self) -> usize {
+        HEADER
+            + self
+                .nodes
+                .iter()
+                .map(|(path, node)| 1 + 2 + path.len() + 4 + contents(node).len())
+                .sum::<usize>()
+    }
+
+    /// Writes the whole file system to the data disk.
+    pub fn save(&self) -> ata::Result<()> {
+        let size = self.stored_size();
+        if size > MAX_STORED {
+            return Err("file system too big for the disk");
+        }
+        let mut out = SectorWriter::new();
+        out.write(MAGIC)?;
+        out.write(&((size - HEADER) as u32).to_le_bytes())?;
+        out.write(&(self.nodes.len() as u32).to_le_bytes())?;
+        for (path, node) in &self.nodes {
+            let kind = match node {
+                Node::Dir => 0u8,
+                Node::File(_) => 1,
+            };
+            let data = contents(node);
+            out.write(&[kind])?;
+            out.write(&(path.len() as u16).to_le_bytes())?;
+            out.write(path.as_bytes())?;
+            out.write(&(data.len() as u32).to_le_bytes())?;
+            out.write(data)?;
+        }
+        out.finish()
+    }
+
+    /// Reads the file system from the data disk. `Ok(None)` means the disk
+    /// works but holds no file system yet.
+    pub fn load() -> ata::Result<Option<FileSystem>> {
+        ata::identify()?; // is there a data disk at all?
+        let mut sector = [0u8; SECTOR_SIZE];
+        ata::read_sector(0, &mut sector)?;
+        if &sector[..8] != MAGIC {
+            return Ok(None);
+        }
+        let body = u32::from_le_bytes(sector[8..12].try_into().unwrap()) as usize;
+        let total = HEADER + body;
+        if total > MAX_STORED {
+            return Err("corrupt file system");
+        }
+        // Read every sector the file system uses into one buffer.
+        let mut bytes = Vec::with_capacity(total.next_multiple_of(SECTOR_SIZE));
+        bytes.extend_from_slice(&sector);
+        for lba in 1..total.div_ceil(SECTOR_SIZE) {
+            ata::read_sector(lba as u32, &mut sector)?;
+            bytes.extend_from_slice(&sector);
+        }
+        parse(&bytes[..total])
+            .map(Some)
+            .ok_or("corrupt file system")
+    }
+}
+
+/// A file's text as bytes (nothing for a directory).
+fn contents(node: &Node) -> &[u8] {
+    match node {
+        Node::Dir => &[],
+        Node::File(text) => text.as_bytes(),
+    }
+}
+
+/// Builds a file system from its stored bytes. `None` if they're malformed.
+fn parse(bytes: &[u8]) -> Option<FileSystem> {
+    let mut input = Reader { bytes, pos: HEADER };
+    let count = u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?);
+    let mut fs = FileSystem::new();
+    for _ in 0..count {
+        let kind = input.take(1)?[0];
+        let path_len = u16::from_le_bytes(input.take(2)?.try_into().ok()?) as usize;
+        let path = core::str::from_utf8(input.take(path_len)?).ok()?;
+        let data_len = u32::from_le_bytes(input.take(4)?.try_into().ok()?) as usize;
+        let data = core::str::from_utf8(input.take(data_len)?).ok()?;
+        if !path.starts_with('/') {
+            return None;
+        }
+        let node = match kind {
+            0 => Node::Dir,
+            1 => Node::File(String::from(data)),
+            _ => return None,
+        };
+        fs.nodes.insert(String::from(path), node);
+    }
+    Some(fs)
+}
+
+/// Reads a byte slice from front to back.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// The next `n` bytes, or `None` if there aren't that many left.
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let slice = self.bytes.get(self.pos..self.pos.checked_add(n)?)?;
+        self.pos += n;
+        Some(slice)
+    }
+}
+
+/// Writes a stream of bytes to consecutive sectors from sector 0, one
+/// sector at a time, without needing the whole stream in memory.
+struct SectorWriter {
+    buf: [u8; SECTOR_SIZE],
+    used: usize,
+    lba: u32,
+}
+
+impl SectorWriter {
+    fn new() -> Self {
+        SectorWriter {
+            buf: [0; SECTOR_SIZE],
+            used: 0,
+            lba: 0,
+        }
+    }
+
+    fn write(&mut self, mut data: &[u8]) -> ata::Result<()> {
+        while !data.is_empty() {
+            let n = data.len().min(SECTOR_SIZE - self.used);
+            self.buf[self.used..self.used + n].copy_from_slice(&data[..n]);
+            self.used += n;
+            data = &data[n..];
+            if self.used == SECTOR_SIZE {
+                ata::write_sector(self.lba, &self.buf)?;
+                self.lba += 1;
+                self.used = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the last, partly filled sector (zero-padded).
+    fn finish(mut self) -> ata::Result<()> {
+        if self.used > 0 {
+            self.buf[self.used..].fill(0);
+            ata::write_sector(self.lba, &self.buf)?;
+        }
+        Ok(())
+    }
 }

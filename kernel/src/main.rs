@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod ata;
 mod fs;
 mod gdt;
 mod heap;

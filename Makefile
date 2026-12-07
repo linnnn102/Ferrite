@@ -38,12 +38,21 @@ $(BUILD)/os.img: $(BUILD)/boot.bin $(BUILD)/kernel.bin
 	dd if=$(BUILD)/kernel.bin of=$@ bs=512 seek=$$boot conv=notrunc 2>/dev/null
 	@echo "built $@"
 
-run: $(BUILD)/os.img
-	qemu-system-x86_64 -drive format=raw,file=$< -no-reboot -serial stdio -d int,cpu_reset -D $(BUILD)/qemu.log
+# The data disk holds the file system. Created once, never overwritten, so
+# files survive rebuilds (`make clean` deletes it).
+$(BUILD)/disk.img: | $(BUILD)
+	dd if=/dev/zero of=$@ bs=1M count=4 2>/dev/null
+	@echo "created empty data disk $@"
+
+# Boot disk = primary master (index 0), data disk = primary slave (index 1).
+DRIVES = -drive format=raw,file=$(BUILD)/os.img,index=0 -drive format=raw,file=$(BUILD)/disk.img,index=1
+
+run: $(BUILD)/os.img $(BUILD)/disk.img
+	qemu-system-x86_64 $(DRIVES) -no-reboot -serial stdio -d int,cpu_reset -D $(BUILD)/qemu.log
 
 # Starts paused and waits for a debugger on port 1234 (lldb: gdb-remote 1234)
-debug: $(BUILD)/os.img
-	qemu-system-x86_64 -drive format=raw,file=$< -no-reboot -serial stdio -s -S
+debug: $(BUILD)/os.img $(BUILD)/disk.img
+	qemu-system-x86_64 $(DRIVES) -no-reboot -serial stdio -s -S
 
 $(BUILD):
 	mkdir -p $@
