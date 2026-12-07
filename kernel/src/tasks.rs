@@ -18,7 +18,7 @@ extern "C" fn clock() {
             80 - text.len(),
             &text,
             vga::Color::Black,
-            vga::Color::LightCyan,
+            vga::Color::Cyan, // a light background (8-15) would blink
         );
         process::sleep_ms(100);
     }
